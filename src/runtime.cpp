@@ -7,6 +7,11 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <system_error>
+#include <array>
 
 namespace reclaim {
 namespace {
@@ -14,8 +19,8 @@ using Clock = std::chrono::steady_clock;
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }
-std::filesystem::path private_directory() {
-    auto pattern = (std::filesystem::temp_directory_path() / "reclaim-stage1-XXXXXX").string();
+std::filesystem::path private_directory(const std::filesystem::path& root) {
+    auto pattern = (root / "reclaim-stage1-XXXXXX").string();
     if (!::mkdtemp(pattern.data())) throw std::runtime_error("Cannot create local backing directory");
     return pattern;
 }
@@ -25,7 +30,7 @@ std::streamsize stream_size(std::size_t n) {
     return static_cast<std::streamsize>(n);
 }
 }
-Runtime::Runtime() : directory_(private_directory()) {}
+Runtime::Runtime(std::filesystem::path root) : directory_(private_directory(root)) {}
 Runtime::~Runtime() {
     std::error_code ec;
     std::filesystem::remove_all(directory_, ec);
@@ -67,12 +72,17 @@ std::size_t Runtime::resident_bytes() const {
     for (const auto& [id,e] : entries_) { (void)id; if(e.bytes) n += e.bytes->size(); }
     return n;
 }
-SemanticRegistry Runtime::snapshot_without(const ObjectId* missing) const {
+SemanticRegistry Runtime::snapshot_without(const ObjectId* missing, const ObjectId* target,
+                                            std::optional<RecoveryKind> force) const {
     SemanticRegistry registry;
     for (const auto& [id,e] : entries_) {
         auto obj = e.metadata;
         obj.resident = e.bytes.has_value() && (!missing || *missing != id);
         if (!e.saved || !std::filesystem::is_regular_file(e.file)) obj.local_read_us.reset();
+        if (target && id == *target && !obj.resident && force) {
+            if (*force == RecoveryKind::Recompute) obj.local_read_us.reset();
+            else obj.compute_us.reset();
+        }
         registry.add(std::move(obj));
     }
     return registry;
@@ -105,9 +115,30 @@ void Runtime::discard(const ObjectId& id) {
         if (!obj.resident) (void)planner.plan(key, {});
     e.bytes.reset();
 }
-RecoveryReport Runtime::materialize(const ObjectId& id) {
+void Runtime::prepare_local_read(const ObjectId& id, bool cold) {
+    const auto& e = entries_.at(id);
+    if (!e.saved) throw std::runtime_error("No saved file: " + id);
+    const int fd = ::open(e.file.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open backing file");
+    struct Guard { int fd; ~Guard() { ::close(fd); } } guard{fd};
+    if (cold) {
+        if (::fdatasync(fd) != 0) throw std::system_error(errno, std::generic_category(), "fdatasync");
+        const int err = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        if (err) throw std::system_error(err, std::generic_category(), "posix_fadvise");
+    } else {
+        std::array<char, 65536> buf;
+        for (;;) {
+            const auto n = ::read(fd, buf.data(), buf.size());
+            if (n == 0) break;
+            if (n < 0 && errno != EINTR) throw std::system_error(errno, std::generic_category(), "warm backing file");
+        }
+    }
+}
+RecoveryReport Runtime::materialize(const ObjectId& id, std::optional<RecoveryKind> force_target) {
     const auto begin = Clock::now();
-    auto registry = snapshot();
+    if (force_target && *force_target != RecoveryKind::Recompute && *force_target != RecoveryKind::LocalRead)
+        throw std::invalid_argument("Unsupported forced recovery route");
+    auto registry = snapshot_without(nullptr, &id, force_target);
     RecoveryReport result;
     result.plan = RecoveryPlanner(registry).plan(id, {});
     result.planning_us = elapsed(begin);
@@ -134,6 +165,12 @@ RecoveryReport Runtime::materialize(const ObjectId& id) {
         const auto validation_us = elapsed(check);
         e.bytes.emplace(std::move(bytes));
         result.measurements.push_back({step, operation_us, validation_us});
+        if (learning_) {
+            auto& estimate = step.kind == RecoveryKind::Recompute ? e.metadata.compute_us : e.metadata.local_read_us;
+            auto& count = step.kind == RecoveryKind::Recompute ? e.compute_samples : e.read_samples;
+            const double observed = operation_us + validation_us;
+            estimate = count++ == 0 ? observed : 0.8 * *estimate + 0.2 * observed;
+        }
     }
     result.total_us = elapsed(begin);
     return result;

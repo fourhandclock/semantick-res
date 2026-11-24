@@ -29,7 +29,7 @@ struct RecoveryReport {
 // and immutable scalar captures. They must not retain borrowed views.
 class Runtime {
 public:
-    Runtime();
+    explicit Runtime(std::filesystem::path backing_root = std::filesystem::temp_directory_path());
     ~Runtime();
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
@@ -39,7 +39,14 @@ public:
     void add(Object metadata, Bytes bytes, Recipe recipe = {});
     double preserve(const ObjectId& id); // actual file-write duration (not durable fsync)
     void discard(const ObjectId& id);
-    RecoveryReport materialize(const ObjectId& id);
+    RecoveryReport materialize(const ObjectId& id,
+                               std::optional<RecoveryKind> force_target = std::nullopt);
+    // Learning is opt-in. First observation replaces the initial estimate;
+    // subsequent observations use an EWMA of operation + validation latency.
+    void set_learning(bool enabled) noexcept { learning_ = enabled; }
+    // Outside the timed recovery: warm the file or request cache eviction.
+    // Cold is advisory, not a guarantee of a physical storage read.
+    void prepare_local_read(const ObjectId& id, bool cold);
     ByteView view(const ObjectId& id) const;
     bool resident(const ObjectId& id) const;
     std::size_t resident_bytes() const;
@@ -52,9 +59,12 @@ private:
         std::filesystem::path file;
         bool saved = false;
         std::uint64_t fingerprint = 0;
+        std::size_t compute_samples = 0, read_samples = 0;
     };
     static std::uint64_t fingerprint(ByteView data);
-    SemanticRegistry snapshot_without(const ObjectId* missing) const;
+    SemanticRegistry snapshot_without(const ObjectId* missing, const ObjectId* target = nullptr,
+                                      std::optional<RecoveryKind> force = std::nullopt) const;
+    bool learning_ = false;
     std::filesystem::path directory_;
     std::unordered_map<ObjectId, Entry> entries_;
 };

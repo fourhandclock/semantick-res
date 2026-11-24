@@ -29,12 +29,12 @@ The long-term goal is to explore automatic semantic discovery through compiler a
 ## Build and Test
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j2
 ctest --test-dir build --output-on-failure
 
-./build/reclaim_demo 2000  # Simulated slow network (RTT in μs)
-./build/reclaim_demo 50    # Simulated fast network
+./build/reclaim_local_demo
+python3 experiments/sweep.py --out results/stage1.1
 ```
 
 ## References

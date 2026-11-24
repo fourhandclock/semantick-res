@@ -1,2 +1,4 @@
 /build/
 /build-asan/
+/results/
+__pycache__/

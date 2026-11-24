@@ -45,6 +45,26 @@ int main() {
         require(!throwing.resident("X@1"),"Failed callback published bytes");
         fails([&]{throwing.add({.id="Y@1",.size_bytes=4096,.compute_us=1},original);});
         fails([&]{throwing.add({.id="Y@1",.size_bytes=4096,.remote_server_us=1},original);});
+        Runtime calibrated;
+        calibrated.add({.id="A",.size_bytes=4096,.compute_us=1,.local_read_us=1},original,
+            [](auto,auto out){std::ranges::fill(out,std::byte{42});});
+        calibrated.preserve("A"); calibrated.discard("A"); calibrated.set_learning(true);
+        auto measured=calibrated.materialize("A",RecoveryKind::Recompute);
+        const auto& m=measured.measurements.at(0);
+        require(m.step.kind==RecoveryKind::Recompute,"Forced recompute ignored");
+        require(*calibrated.snapshot().at("A").compute_us==m.operation_us+m.validation_us,"First observation not learned");
+        calibrated.discard("A"); calibrated.prepare_local_read("A",false);
+        auto read=calibrated.materialize("A",RecoveryKind::LocalRead);
+        require(read.measurements.at(0).step.kind==RecoveryKind::LocalRead,"Forced local read ignored");
+        const auto learned=calibrated.snapshot().at("A");
+        calibrated.set_learning(false); calibrated.discard("A");
+        auto frozen=calibrated.materialize("A");
+        require(frozen.plan.estimated_total_us==std::min(*learned.compute_us,*learned.local_read_us),"Auto did not use learned costs");
+        require(calibrated.snapshot().at("A").compute_us==learned.compute_us && calibrated.snapshot().at("A").local_read_us==learned.local_read_us,"Frozen estimates changed");
+        calibrated.discard("A"); fails([&]{calibrated.materialize("A",RecoveryKind::RemoteFetch);});
+        require(!calibrated.resident("A"),"Invalid forced mode changed residency");
+        local.discard("X@1"); fails([&]{local.materialize("X@1",RecoveryKind::Recompute);});
+        require(!local.resident("X@1"),"Unavailable forced mode changed residency");
         std::cout<<"All runtime tests passed.\n";
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }
