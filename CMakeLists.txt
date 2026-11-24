@@ -10,14 +10,15 @@ option(RECLAIM_ENABLE_SANITIZERS "Enable ASan and UBSan for GCC/Clang" OFF)
 add_library(reclaim_core
     src/registry.cpp
     src/planner.cpp
+    src/runtime.cpp
 )
 target_include_directories(reclaim_core PUBLIC include)
 target_compile_options(reclaim_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
 
 if(RECLAIM_ENABLE_SANITIZERS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
-        add_link_options(-fsanitize=address,undefined)
+        target_compile_options(reclaim_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(reclaim_core PUBLIC -fsanitize=address,undefined)
     else()
         message(FATAL_ERROR "Sanitizers option requires GCC or Clang")
     endif()
@@ -26,9 +27,15 @@ endif()
 add_executable(reclaim_demo apps/demo.cpp)
 target_link_libraries(reclaim_demo PRIVATE reclaim_core)
 
+add_executable(reclaim_local_demo apps/local_demo.cpp)
+target_link_libraries(reclaim_local_demo PRIVATE reclaim_core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(reclaim_tests tests/test_planner.cpp)
     target_link_libraries(reclaim_tests PRIVATE reclaim_core)
     add_test(NAME planner_tests COMMAND reclaim_tests)
+    add_executable(reclaim_runtime_tests tests/test_runtime.cpp)
+    target_link_libraries(reclaim_runtime_tests PRIVATE reclaim_core)
+    add_test(NAME runtime_tests COMMAND reclaim_runtime_tests)
 endif()
