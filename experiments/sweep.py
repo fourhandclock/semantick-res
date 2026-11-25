@@ -15,10 +15,12 @@ import tempfile
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary', default='build/reclaim_bench')
-    p.add_argument('--out', default='results/stage1.1')
+    p.add_argument('--out', default='results/stage1.2')
     p.add_argument('--backing-dir', default=tempfile.gettempdir())
     p.add_argument('--suite', choices=['quick', 'full'], default='quick')
     p.add_argument('--cold', action='store_true', help='also request per-file cache eviction (advisory)')
+    p.add_argument('--planner', choices=['baseline','optimized','compare'], default='compare')
+    p.add_argument('--validation', choices=['strict','trusted-recipe','both'], default='strict')
     p.add_argument('--warmup', type=int, default=3)
     p.add_argument('--train', type=int, default=10)
     p.add_argument('--trials', type=int, default=30)
@@ -34,13 +36,14 @@ def main():
     cases = [(s, r, 0, 'chain', 'resident') for s,r in itertools.product(sizes, [0, 4, 32])]
     cases += [(4096, 4, d, shape, state) for d,shape,state in itertools.product(depths, ['chain','diamond'], ['resident','half','absent'])]
     modes = ['warm','cold-advised'] if a.cold else ['warm']
+    validations = ['strict','trusted-recipe'] if a.validation=='both' else [a.validation]
     def cmd_output(args):
         try: return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=5).strip()
         except (OSError, subprocess.SubprocessError): return 'unavailable'
     cpu = Path('/proc/cpuinfo').read_text().splitlines() if Path('/proc/cpuinfo').exists() else []
     cache = Path(binary).parent / 'CMakeCache.txt'
     build = [line for line in cache.read_text().splitlines() if line.startswith(('CMAKE_BUILD_TYPE:', 'CMAKE_CXX_COMPILER:', 'CMAKE_CXX_FLAGS_RELEASE:'))] if cache.exists() else []
-    metadata = dict(platform=platform.platform(), machine=platform.machine(), cpu=next((l.split(':',1)[1].strip() for l in cpu if l.startswith('model name')), 'unknown'), build=build, backing_dir=str(root), filesystem=cmd_output(['stat','-f','-c','%T',str(root)]), arguments=vars(a), cases=len(cases)*len(modes), status='running')
+    metadata = dict(platform=platform.platform(), machine=platform.machine(), cpu=next((l.split(':',1)[1].strip() for l in cpu if l.startswith('model name')), 'unknown'), build=build, backing_dir=str(root), filesystem=cmd_output(['stat','-f','-c','%T',str(root)]), arguments=vars(a), cases=len(cases)*len(modes)*len(validations), status='running')
     compiler = next((line.split('=',1)[1] for line in build if line.startswith('CMAKE_CXX_COMPILER:')), 'c++')
     metadata['compiler_version'] = cmd_output([compiler,'--version'])
     metadata['binary_sha256'] = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
@@ -49,9 +52,9 @@ def main():
     try:
         with (out/'raw.csv').open('w',newline='') as f, (out/'run.log').open('w') as log:
             writer = None
-            for i,(s,r,d,shape,state,mode) in enumerate((*case,mode) for case in cases for mode in modes):
-                cmd = [binary,'--size',str(s),'--rounds',str(r),'--depth',str(d),'--shape',shape,'--residency',state,'--cache',mode,'--backing-dir',str(root),'--warmup',str(a.warmup),'--train',str(a.train),'--trials',str(a.trials),'--seed',str(a.seed)]
-                print(f'{i+1}/{metadata["cases"]}: {s} bytes, rounds={r}, depth={d}, {shape}, {state}, {mode}',file=sys.stderr)
+            for i,(s,r,d,shape,state,mode,validation) in enumerate((*case,mode,validation) for case in cases for mode in modes for validation in validations):
+                cmd = [binary,'--size',str(s),'--rounds',str(r),'--depth',str(d),'--shape',shape,'--residency',state,'--cache',mode,'--backing-dir',str(root),'--warmup',str(a.warmup),'--train',str(a.train),'--trials',str(a.trials),'--seed',str(a.seed),'--planner',a.planner,'--validation',validation]
+                print(f'{i+1}/{metadata["cases"]}: {s} bytes, rounds={r}, depth={d}, {shape}, {state}, {mode}, {validation}',file=sys.stderr)
                 log.write(json.dumps(cmd)+'\n'); log.flush()
                 result = subprocess.run(cmd, capture_output=True,text=True,timeout=a.timeout)
                 log.write(result.stderr); log.flush()

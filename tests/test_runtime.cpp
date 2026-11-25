@@ -65,6 +65,15 @@ int main() {
         require(!calibrated.resident("A"),"Invalid forced mode changed residency");
         local.discard("X@1"); fails([&]{local.materialize("X@1",RecoveryKind::Recompute);});
         require(!local.resident("X@1"),"Unavailable forced mode changed residency");
+        Runtime trusted(std::filesystem::temp_directory_path(),ValidationMode::TrustedRecipe);
+        trusted.add({.id="T",.size_bytes=4096,.compute_us=1,.local_read_us=1},original,
+            [](auto,auto out){std::ranges::fill(out,std::byte{42});});
+        trusted.preserve("T"); trusted.discard("T");
+        auto t=trusted.materialize("T",RecoveryKind::Recompute);
+        require(t.measurements.at(0).validation_us==0 && equal(trusted.view("T"),original),"Trusted recipe mode failed");
+        trusted.discard("T"); trusted.set_planner(PlannerKind::Baseline);
+        auto tr=trusted.materialize("T",RecoveryKind::LocalRead);
+        require(tr.measurements.at(0).validation_us>0 && equal(trusted.view("T"),original),"Trusted mode must still validate reads");
         std::cout<<"All runtime tests passed.\n";
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

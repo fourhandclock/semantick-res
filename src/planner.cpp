@@ -1,6 +1,7 @@
 #include "reclaim/planner.hpp"
 
 #include <cmath>
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -17,8 +18,11 @@ const char* to_string(RecoveryKind kind) noexcept {
     return "unknown";
 }
 
-RecoveryPlan RecoveryPlanner::plan(const ObjectId& target, NetworkConditions network) const {
+RecoveryPlan RecoveryPlanner::plan(const ObjectId& target, NetworkConditions network, PlannerStats* stats) const {
+    if (stats) *stats = {};
+    const auto start = std::chrono::steady_clock::now();
     registry_.validate();
+    if (stats) stats->registry_validation_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-start).count();
     if (!std::isfinite(network.rtt_us) || network.rtt_us < 0.0 ||
         !(network.bandwidth_bytes_per_us > 0.0) ||
         std::isnan(network.bandwidth_bytes_per_us)) {
@@ -30,11 +34,12 @@ RecoveryPlan RecoveryPlanner::plan(const ObjectId& target, NetworkConditions net
     for (const auto& [id, object] : registry_.objects()) {
         if (object.resident) state.available.insert(id);
     }
-    recover(target, network, state);
+    recover(target, network, state, stats);
     return std::move(state.plan);
 }
 
-void RecoveryPlanner::recover(const ObjectId& id, NetworkConditions net, State& state) const {
+void RecoveryPlanner::recover(const ObjectId& id, NetworkConditions net, State& state, PlannerStats* stats) const {
+    if (stats) ++stats->visited;
     if (state.available.contains(id)) return;
 
     const Object& obj = registry_.at(id);
@@ -46,6 +51,7 @@ void RecoveryPlanner::recover(const ObjectId& id, NetworkConditions net, State& 
             best = std::move(candidate);
     };
     auto append_direct = [&](RecoveryKind kind, double cost) {
+        if (stats) { ++stats->alternatives; ++stats->state_copies; }
         State candidate = state;
         candidate.available.insert(id);
         candidate.plan.steps.push_back({id, kind, cost});
@@ -62,9 +68,10 @@ void RecoveryPlanner::recover(const ObjectId& id, NetworkConditions net, State& 
     }
 
     if (obj.compute_us) {
+        if (stats) { ++stats->alternatives; ++stats->state_copies; }
         State candidate = state;
         try {
-            for (const auto& dep : obj.dependencies) recover(dep, net, candidate);
+            for (const auto& dep : obj.dependencies) recover(dep, net, candidate, stats);
             candidate.available.insert(id);
             candidate.plan.steps.push_back({id, RecoveryKind::Recompute, *obj.compute_us});
             candidate.plan.estimated_total_us += *obj.compute_us;

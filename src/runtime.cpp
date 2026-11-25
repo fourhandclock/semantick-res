@@ -1,6 +1,7 @@
 #include "reclaim/runtime.hpp"
 
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -30,7 +31,8 @@ std::streamsize stream_size(std::size_t n) {
     return static_cast<std::streamsize>(n);
 }
 }
-Runtime::Runtime(std::filesystem::path root) : directory_(private_directory(root)) {}
+Runtime::Runtime(std::filesystem::path root, ValidationMode validation)
+    : validation_(validation), directory_(private_directory(root)) {}
 Runtime::~Runtime() {
     std::error_code ec;
     std::filesystem::remove_all(directory_, ec);
@@ -110,9 +112,32 @@ void Runtime::discard(const ObjectId& id) {
     auto registry = snapshot_without(&id);
     // Check all objects, not only the target: a resident dependent might later
     // need a recoverable input. All missing objects must retain a valid path.
-    RecoveryPlanner planner(registry);
-    for (const auto& [key,obj] : registry.objects())
-        if (!obj.resident) (void)planner.plan(key, {});
+    // Feasibility, not optimization: all missing objects must have a valid
+    // route. Memoize the boolean result across the DAG. The runtime only
+    // supports local backing files and recipes, and add() enforces a DAG.
+    registry.validate();
+    std::unordered_map<ObjectId, bool> feasible;
+    std::function<bool(const ObjectId&)> can_recover = [&](const ObjectId& key) {
+        if (auto it = feasible.find(key); it != feasible.end()) return it->second;
+        const auto& obj = registry.at(key);
+        bool ok = obj.resident || obj.local_read_us.has_value();
+        if (!ok && obj.compute_us)
+            ok = std::all_of(obj.dependencies.begin(), obj.dependencies.end(), can_recover);
+        feasible.emplace(key, ok);
+        return ok;
+    };
+    bool overflow_risk = false;
+    const double bound = std::numeric_limits<double>::max() /
+        (2.0 * static_cast<double>(registry.objects().size()));
+    for (const auto& [key,obj] : registry.objects()) {
+        if (!obj.resident && !can_recover(key))
+            throw std::runtime_error("No valid recovery route for: " + key);
+        if ((obj.compute_us && *obj.compute_us > bound) ||
+            (obj.local_read_us && *obj.local_read_us > bound)) overflow_risk = true;
+    }
+    // Preserve the old finite-cost feasibility check for pathological inputs.
+    if (overflow_risk) for (const auto& [key,obj] : registry.objects())
+        if (!obj.resident) (void)OptimizedPlanner(registry).plan(key, {});
     e.bytes.reset();
 }
 void Runtime::prepare_local_read(const ObjectId& id, bool cold) {
@@ -140,7 +165,13 @@ RecoveryReport Runtime::materialize(const ObjectId& id, std::optional<RecoveryKi
         throw std::invalid_argument("Unsupported forced recovery route");
     auto registry = snapshot_without(nullptr, &id, force_target);
     RecoveryReport result;
-    result.plan = RecoveryPlanner(registry).plan(id, {});
+    result.snapshot_us = elapsed(begin);
+    const auto planning = Clock::now();
+    if (planner_ == PlannerKind::Baseline)
+        result.plan = RecoveryPlanner(registry).plan(id, {}, &result.planner_stats);
+    else
+        result.plan = OptimizedPlanner(registry).plan(id, {}, &result.planner_stats);
+    result.search_us = std::max(0.0, elapsed(planning) - result.planner_stats.registry_validation_us);
     result.planning_us = elapsed(begin);
     for (const auto& step : result.plan.steps) {
         auto& e = entries_.at(step.object);
@@ -160,9 +191,12 @@ RecoveryReport Runtime::materialize(const ObjectId& id, std::optional<RecoveryKi
         } else throw std::logic_error("Unsupported recovery kind");
         const auto operation_us = elapsed(start);
         const auto check = Clock::now();
-        if (fingerprint(bytes) != e.fingerprint)
-            throw std::runtime_error("Recovery content mismatch: " + step.object);
-        const auto validation_us = elapsed(check);
+        double validation_us = 0;
+        if (validation_ == ValidationMode::Strict || step.kind != RecoveryKind::Recompute) {
+            if (fingerprint(bytes) != e.fingerprint)
+                throw std::runtime_error("Recovery content mismatch: " + step.object);
+            validation_us = elapsed(check);
+        }
         e.bytes.emplace(std::move(bytes));
         result.measurements.push_back({step, operation_us, validation_us});
         if (learning_) {

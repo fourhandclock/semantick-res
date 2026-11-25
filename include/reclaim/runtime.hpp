@@ -17,10 +17,15 @@ struct StepMeasurement {
     double operation_us = 0;
     double validation_us = 0;
 };
+enum class ValidationMode { Strict, TrustedRecipe };
+
 struct RecoveryReport {
     RecoveryPlan plan;
     std::vector<StepMeasurement> measurements;
     double planning_us = 0;
+    double snapshot_us = 0;
+    double search_us = 0; // excludes registry validation
+    PlannerStats planner_stats;
     double total_us = 0;
 };
 
@@ -29,7 +34,8 @@ struct RecoveryReport {
 // and immutable scalar captures. They must not retain borrowed views.
 class Runtime {
 public:
-    explicit Runtime(std::filesystem::path backing_root = std::filesystem::temp_directory_path());
+    explicit Runtime(std::filesystem::path backing_root = std::filesystem::temp_directory_path(),
+                     ValidationMode validation = ValidationMode::Strict);
     ~Runtime();
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
@@ -43,6 +49,7 @@ public:
                                std::optional<RecoveryKind> force_target = std::nullopt);
     // Learning is opt-in. First observation replaces the initial estimate;
     // subsequent observations use an EWMA of operation + validation latency.
+    void set_planner(PlannerKind kind) noexcept { planner_ = kind; }
     void set_learning(bool enabled) noexcept { learning_ = enabled; }
     // Outside the timed recovery: warm the file or request cache eviction.
     // Cold is advisory, not a guarantee of a physical storage read.
@@ -65,6 +72,8 @@ private:
     SemanticRegistry snapshot_without(const ObjectId* missing, const ObjectId* target = nullptr,
                                       std::optional<RecoveryKind> force = std::nullopt) const;
     bool learning_ = false;
+    PlannerKind planner_ = PlannerKind::Optimized;
+    const ValidationMode validation_;
     std::filesystem::path directory_;
     std::unordered_map<ObjectId, Entry> entries_;
 };

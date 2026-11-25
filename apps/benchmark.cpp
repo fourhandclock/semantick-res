@@ -14,7 +14,7 @@ using Clock = std::chrono::steady_clock;
 struct Config {
     std::size_t size = 65536, rounds = 4, depth = 0, warmup = 3, train = 10, trials = 30;
     unsigned seed = 42;
-    std::string shape = "chain", residency = "absent", cache = "warm";
+    std::string shape = "chain", residency = "absent", cache = "warm", planner = "compare", validation = "strict";
     std::filesystem::path backing = std::filesystem::temp_directory_path();
 };
 std::size_t number(std::string_view s) {
@@ -29,6 +29,7 @@ Config parse(int argc,char** argv) {
         if(k=="--help") {
             std::cout<<"reclaim_bench [--size bytes] [--rounds n] [--depth n] [--shape chain|diamond]\n"
                        " [--residency resident|half|absent] [--cache warm|cold-advised]\n"
+                       " [--planner baseline|optimized|compare] [--validation strict|trusted-recipe]\n"
                        " [--warmup n] [--train n] [--trials n] [--seed n] [--backing-dir path]\n"
                        "Writes raw CSV to stdout; diagnostics to stderr.\n";
             std::exit(0);
@@ -40,6 +41,7 @@ Config parse(int argc,char** argv) {
         else if(k=="--train") c.train=number(v); else if(k=="--trials") c.trials=number(v);
         else if(k=="--seed") {auto n=number(v); if(n>4294967295ULL) throw std::invalid_argument("Seed out of range"); c.seed=static_cast<unsigned>(n);}
         else if(k=="--shape") c.shape=v; else if(k=="--residency") c.residency=v;
+        else if(k=="--planner") c.planner=v; else if(k=="--validation") c.validation=v;
         else if(k=="--cache") c.cache=v; else if(k=="--backing-dir") c.backing=v;
         else throw std::invalid_argument("Unknown argument: "+k);
     }
@@ -48,6 +50,8 @@ Config parse(int argc,char** argv) {
     if(c.shape!="chain" && c.shape!="diamond") throw std::invalid_argument("Invalid shape");
     if(c.residency!="resident" && c.residency!="half" && c.residency!="absent") throw std::invalid_argument("Invalid residency");
     if(c.cache!="warm" && c.cache!="cold-advised") throw std::invalid_argument("Invalid cache mode");
+    if(c.planner!="baseline" && c.planner!="optimized" && c.planner!="compare") throw std::invalid_argument("Invalid planner");
+    if(c.validation!="strict" && c.validation!="trusted-recipe") throw std::invalid_argument("Invalid validation mode");
     // Cap payload even in the worst case; expected target copy and allocator overhead extra.
     if(c.size*(1+c.depth*(c.shape=="diamond"?2:1))>256ULL*1024*1024) throw std::invalid_argument("Graph payload exceeds 256 MiB");
     return c;
@@ -71,7 +75,7 @@ Recipe recipe(std::size_t rounds, std::size_t tag) {
 int main(int argc,char** argv) {
     try {
         const auto c=parse(argc,argv);
-        Runtime rt(c.backing);
+        Runtime rt(c.backing,c.validation=="strict"?ValidationMode::Strict:ValidationMode::TrustedRecipe);
         std::vector<ObjectId> ids, prev;
         std::vector<std::size_t> levels;
         Bytes expected;
@@ -93,8 +97,10 @@ int main(int argc,char** argv) {
         const auto target=add(c.depth,true);
         const auto preserve_us=rt.preserve(target);
         std::mt19937 rng(c.seed);
-        std::cout<<"size_bytes,rounds,depth,shape,residency,cache,seed,phase,trial,mode,chosen,steps,estimated_work_us,operation_us,validation_us,planning_us,total_us,discard_us,cache_prep_us,preserve_once_us,resident_before_bytes,resident_after_bytes\n"<<std::setprecision(12);
+        std::cout<<"size_bytes,rounds,depth,shape,residency,cache,seed,phase,trial,mode,chosen,steps,estimated_work_us,operation_us,validation_us,planning_us,total_us,discard_us,cache_prep_us,preserve_once_us,resident_before_bytes,resident_after_bytes,planner,validation,snapshot_us,registry_validation_us,search_us,visited,alternatives,pruned,state_copies,rolled_back_steps\n"<<std::setprecision(12);
         auto run=[&](std::string_view phase,std::size_t trial,int mode) {
+            const bool baseline = mode==3 || c.planner=="baseline" || (c.planner=="compare" && mode<2);
+            rt.set_planner(baseline?PlannerKind::Baseline:PlannerKind::Optimized);
             const auto start=Clock::now();
             for(std::size_t j=ids.size();j-->0;) {
                 if(ids[j]==target || c.residency=="absent" || (c.residency=="half" && levels[j]>=c.depth/2)) rt.discard(ids[j]);
@@ -113,15 +119,15 @@ int main(int argc,char** argv) {
                 throw std::runtime_error("Unexpected recovery route");
             double op=0,val=0; for(const auto& m:report.measurements) {op+=m.operation_us; val+=m.validation_us;}
             const auto chosen=report.measurements.back().step.kind==RecoveryKind::Recompute?"recompute":"local_read";
-            const std::array<const char*,3> names={"recompute","local_read","auto"};
-            std::cout<<c.size<<','<<c.rounds<<','<<c.depth<<','<<c.shape<<','<<c.residency<<','<<c.cache<<','<<c.seed<<','<<phase<<','<<trial<<','<<names[mode]<<','<<chosen<<','<<report.measurements.size()<<','<<report.plan.estimated_total_us<<','<<op<<','<<val<<','<<report.planning_us<<','<<report.total_us<<','<<discard_us<<','<<prep_us<<','<<preserve_us<<','<<resident_before<<','<<rt.resident_bytes()<<'\n';
+            const std::array<const char*,4> names={"recompute","local_read","auto","auto_baseline"};
+            std::cout<<c.size<<','<<c.rounds<<','<<c.depth<<','<<c.shape<<','<<c.residency<<','<<c.cache<<','<<c.seed<<','<<phase<<','<<trial<<','<<names[mode]<<','<<chosen<<','<<report.measurements.size()<<','<<report.plan.estimated_total_us<<','<<op<<','<<val<<','<<report.planning_us<<','<<report.total_us<<','<<discard_us<<','<<prep_us<<','<<preserve_us<<','<<resident_before<<','<<rt.resident_bytes()<<','<<(baseline?"baseline":"optimized")<<','<<c.validation<<','<<report.snapshot_us<<','<<report.planner_stats.registry_validation_us<<','<<report.search_us<<','<<report.planner_stats.visited<<','<<report.planner_stats.alternatives<<','<<report.planner_stats.pruned<<','<<report.planner_stats.state_copies<<','<<report.planner_stats.rolled_back_steps<<'\n';
         };
         auto pair=[&](std::string_view phase,std::size_t i){std::array<int,2> modes={0,1};std::shuffle(modes.begin(),modes.end(),rng); for(int m:modes) run(phase,i,m);};
         for(std::size_t i=0;i<c.warmup;++i) pair("warmup",i);
         rt.set_learning(true);
         for(std::size_t i=0;i<c.train;++i) pair("train",i);
         rt.set_learning(false);
-        for(std::size_t i=0;i<c.trials;++i) {std::array<int,3> modes={0,1,2};std::shuffle(modes.begin(),modes.end(),rng);for(int m:modes) run("test",i,m);}
+        for(std::size_t i=0;i<c.trials;++i) {std::vector<int> modes={0,1,2};if(c.planner=="compare") modes.push_back(3);std::shuffle(modes.begin(),modes.end(),rng);for(int m:modes) run("test",i,m);}
         std::cerr<<"Completed: exact target-byte comparisons passed. Cache="<<c.cache<<"; no physical SSD guarantee.\n";
     } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }
