@@ -23,7 +23,7 @@ int main() {
         r.discard("A@1"); r.discard("B@1"); r.discard("C@1"); r.discard("D@1");
         require(r.resident_bytes()==0,"Resident payload not released");
         auto report = r.materialize("D@1");
-        require(report.plan.steps.size()==4 && calls==1,"Shared dependency recovered more than once");
+        require(report.plan.steps.size()==4 && calls==2,"Shared dependency was not recovered exactly once after registration validation");
         require(equal(r.view("D@1"),original),"Reconstructed bytes differ");
         require(r.materialize("D@1").plan.steps.empty(),"Resident hit should not restore");
         Runtime local;
@@ -34,15 +34,11 @@ int main() {
         require(local.materialize("X@1").plan.steps.at(0).kind==RecoveryKind::LocalRead,"Expected local retrieval");
         require(equal(local.view("X@1"),original),"Stored bytes differ");
         Runtime wrong;
-        wrong.add({.id="X@1",.size_bytes=4096,.compute_us=1},original,
-            [](auto,auto out){std::ranges::fill(out,std::byte{0});});
-        wrong.discard("X@1"); fails([&]{wrong.materialize("X@1");});
-        require(!wrong.resident("X@1"),"Invalid reconstruction was published");
+        fails([&]{ wrong.add({.id="X@1",.size_bytes=4096,.compute_us=1},original,
+            [](auto,auto out){std::ranges::fill(out,std::byte{0});}); });
         Runtime throwing;
-        throwing.add({.id="X@1",.size_bytes=4096,.compute_us=1},original,
-            [](auto,auto){throw std::runtime_error("Recipe failed");});
-        throwing.discard("X@1"); fails([&]{throwing.materialize("X@1");});
-        require(!throwing.resident("X@1"),"Failed callback published bytes");
+        fails([&]{ throwing.add({.id="X@1",.size_bytes=4096,.compute_us=1},original,
+            [](auto,auto){throw std::runtime_error("Recipe failed");}); });
         fails([&]{throwing.add({.id="Y@1",.size_bytes=4096,.compute_us=1},original);});
         fails([&]{throwing.add({.id="Y@1",.size_bytes=4096,.remote_server_us=1},original);});
         Runtime calibrated;

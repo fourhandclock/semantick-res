@@ -46,6 +46,7 @@ void SemanticRegistry::validate() const {
         check_cost(object.compute_us, "compute cost");
         check_cost(object.decompress_us, "decompression cost");
         check_cost(object.local_read_us, "local read cost");
+        check_cost(object.local_write_us, "local write cost");
         check_cost(object.remote_server_us, "remote server cost");
         for (const auto& dep : object.dependencies) visit(dep);
         visited[id] = Visit::Done;

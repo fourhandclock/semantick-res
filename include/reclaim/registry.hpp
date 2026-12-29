@@ -16,10 +16,10 @@ struct Object {
     std::vector<ObjectId> dependencies;
     bool resident = false;
 
-
     std::optional<double> compute_us;
     std::optional<double> decompress_us;
     std::optional<double> local_read_us;
+    std::optional<double> local_write_us;
     std::optional<double> remote_server_us;
 };
 
@@ -34,4 +34,4 @@ private:
     std::unordered_map<ObjectId, Object> objects_;
 };
 
-} 
+}
