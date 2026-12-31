@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <queue>
+#include <sys/types.h>
 #include <stdexcept>
 #include <system_error>
 #include <unordered_set>
@@ -35,6 +36,20 @@ std::streamsize stream_size(std::size_t n) {
     if (n > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
         throw std::length_error("Object too large for file I/O");
     return static_cast<std::streamsize>(n);
+}
+
+void write_all(int fd, ByteView bytes, const ObjectId& id) {
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const auto remaining = bytes.size() - offset;
+        const auto amount = ::write(fd, bytes.data() + offset, remaining);
+        if (amount < 0) {
+            if (errno == EINTR) continue;
+            throw std::system_error(errno, std::generic_category(), "write backing object " + id);
+        }
+        if (amount == 0) throw std::runtime_error("Zero-length backing write: " + id);
+        offset += static_cast<std::size_t>(amount);
+    }
 }
 
 bool valid_cost(const std::optional<double>& cost) {
@@ -91,6 +106,12 @@ void Runtime::touch(const ObjectId& id) {
     ++access_clock_;
     entry.last_access = access_clock_;
     ++entry.access_count;
+}
+
+void Runtime::set_dependency_penalty_weight(double weight) {
+    if (!std::isfinite(weight) || weight < 0.0)
+        throw std::invalid_argument("Dependency penalty weight must be finite and non-negative");
+    dependency_penalty_weight_ = weight;
 }
 
 void Runtime::add(Object metadata, Bytes bytes, Recipe recipe) {
@@ -249,7 +270,9 @@ std::size_t Runtime::count_transitive_dependents(
     return seen.size();
 }
 
-std::optional<Runtime::Candidate> Runtime::choose_victim(const std::unordered_set<ObjectId>& protected_ids) {
+std::optional<Runtime::Candidate> Runtime::choose_victim(
+    const std::unordered_set<ObjectId>& protected_ids, SelectionDiagnostics* diagnostics) {
+    SelectionDiagnostics local_diagnostics;
     std::unordered_map<ObjectId, std::vector<ObjectId>> reverse;
     reverse.reserve(entries_.size());
     for (const auto& [id, entry] : entries_) {
@@ -262,6 +285,7 @@ std::optional<Runtime::Candidate> Runtime::choose_victim(const std::unordered_se
 
     for (const auto& [id, entry] : entries_) {
         if (!entry.bytes || protected_ids.contains(id)) continue;
+        ++local_diagnostics.candidates_considered;
 
         const auto compute_plan = entry.recipe && entry.recipe_verified
             ? estimate_eviction_route(id, RecoveryKind::Recompute)
@@ -275,6 +299,10 @@ std::optional<Runtime::Candidate> Runtime::choose_victim(const std::unordered_se
         candidate.id = id;
         candidate.last_access = entry.last_access;
         candidate.transitive_dependents = count_transitive_dependents(id, reverse);
+        local_diagnostics.max_transitive_dependents = std::max(
+            local_diagnostics.max_transitive_dependents, candidate.transitive_dependents);
+        if (candidate.transitive_dependents > 0)
+            ++local_diagnostics.candidates_with_dependents;
 
         const double write_estimate = saved_copy ? 0.0 : entry.metadata.local_write_us.value_or(0.0);
         const bool write_cost_known = saved_copy || entry.metadata.local_write_us.has_value();
@@ -334,8 +362,9 @@ std::optional<Runtime::Candidate> Runtime::choose_victim(const std::unordered_se
         const double reuse = access_weight(entry, now);
         double projected_cost = candidate.estimated_recovery_us * reuse + candidate.estimated_write_us;
         if (eviction_policy_ == EvictionPolicy::DependencyAware) {
-            // This is a deliberately simple proxy: evicting an object used by
-            // many recently/frequently accessed descendants is penalized.
+            // Experimental proxy for the future value of retaining a shared
+            // dependency. It is intentionally observable in the event log so
+            // workloads can test whether this heuristic predicts real savings.
             double descendant_weight = 0.0;
             std::queue<ObjectId> pending;
             std::unordered_set<ObjectId> seen;
@@ -354,7 +383,16 @@ std::optional<Runtime::Candidate> Runtime::choose_victim(const std::unordered_se
                     }
                 }
             }
-            projected_cost += candidate.estimated_recovery_us * 0.25 * descendant_weight;
+            candidate.dependent_weight = descendant_weight;
+            candidate.dependency_penalty_us = candidate.estimated_recovery_us *
+                dependency_penalty_weight_ * descendant_weight;
+            projected_cost += candidate.dependency_penalty_us;
+            local_diagnostics.max_dependent_weight = std::max(
+                local_diagnostics.max_dependent_weight, descendant_weight);
+            if (candidate.dependency_penalty_us > local_diagnostics.max_dependency_penalty_us) {
+                local_diagnostics.max_dependency_penalty_us = candidate.dependency_penalty_us;
+                local_diagnostics.max_dependency_penalty_object = id;
+            }
         }
 
         candidate.score = projected_cost / static_cast<double>(entry.metadata.size_bytes);
@@ -369,6 +407,7 @@ std::optional<Runtime::Candidate> Runtime::choose_victim(const std::unordered_se
                    (candidate.score == best->score && candidate.id < best->id)));
         if (better) best = std::move(candidate);
     }
+    if (diagnostics) *diagnostics = std::move(local_diagnostics);
     return best;
 }
 
@@ -385,43 +424,78 @@ EvictionReport Runtime::reclaim_to_fit(
 
     while (resident_bytes() > *memory_budget_ - incoming_bytes) {
         const auto selection_start = Clock::now();
-        auto victim = choose_victim(protected_ids);
+        SelectionDiagnostics diagnostics;
+        auto victim = choose_victim(protected_ids, &diagnostics);
         report.selection_us += elapsed(selection_start);
+        report.candidates_considered += diagnostics.candidates_considered;
+        report.candidates_with_dependents += diagnostics.candidates_with_dependents;
+        report.max_transitive_dependents_seen = std::max(
+            report.max_transitive_dependents_seen, diagnostics.max_transitive_dependents);
+        report.max_dependent_weight_seen = std::max(
+            report.max_dependent_weight_seen, diagnostics.max_dependent_weight);
+        if (diagnostics.max_dependency_penalty_us > report.max_dependency_penalty_us_seen) {
+            report.max_dependency_penalty_us_seen = diagnostics.max_dependency_penalty_us;
+            report.max_dependency_penalty_object = diagnostics.max_dependency_penalty_object;
+        }
         if (!victim) {
             report.resident_after_bytes = resident_bytes();
             report.total_us = elapsed(start);
+            report.bookkeeping_us = std::max(0.0, report.total_us - report.selection_us -
+                report.preservation_us - report.discard_us);
             last_eviction_report_ = report;
             throw std::runtime_error("Memory budget cannot be met: no safely evictable resident object");
         }
 
         auto& entry = entries_.at(victim->id);
         const auto before = resident_bytes();
-        double measured_write = 0.0;
+        PreservationMeasurement preservation;
         if (victim->action == EvictionAction::PreserveBytes &&
             !(entry.saved && std::filesystem::is_regular_file(entry.file))) {
-            measured_write = preserve(victim->id);
-            report.preservation_us += measured_write;
+            preservation = preserve_measured(victim->id);
+            report.preservation_us += preservation.total_us;
+            report.preservation_open_us += preservation.open_us;
+            report.preservation_write_us += preservation.write_us;
+            report.preservation_close_us += preservation.close_us;
+            report.preservation_rename_us += preservation.rename_us;
+            report.preservation_other_us += preservation.other_us;
         } else if (victim->action == EvictionAction::KeepRecipe) {
             // A recipe-only decision must not silently retain an older backing
             // copy; otherwise the selected representation is not actually used.
             drop_saved_copy(victim->id);
         }
+
+        const auto discard_start = Clock::now();
         discard(victim->id);
+        const double discard_us = elapsed(discard_start);
+        report.discard_us += discard_us;
         const auto after = resident_bytes();
         const auto freed = before - after;
         report.bytes_freed += freed;
-        report.events.push_back({victim->id, victim->action, freed,
-                                 victim->estimated_recovery_us, victim->estimated_write_us,
-                                 victim->write_cost_known, measured_write, victim->score,
-                                 victim->transitive_dependents});
+
+        EvictionEvent event;
+        event.object = victim->id;
+        event.action = victim->action;
+        event.bytes_freed = freed;
+        event.estimated_recovery_us = victim->estimated_recovery_us;
+        event.estimated_write_us = victim->estimated_write_us;
+        event.write_cost_known = victim->write_cost_known;
+        event.measured_write_us = preservation.total_us;
+        event.score = victim->score;
+        event.transitive_dependents = victim->transitive_dependents;
+        event.dependent_weight = victim->dependent_weight;
+        event.dependency_penalty_us = victim->dependency_penalty_us;
+        event.preservation = preservation;
+        event.discard_us = discard_us;
+        report.events.push_back(std::move(event));
     }
 
     report.resident_after_bytes = resident_bytes();
     report.total_us = elapsed(start);
+    report.bookkeeping_us = std::max(0.0, report.total_us - report.selection_us -
+        report.preservation_us - report.discard_us);
     last_eviction_report_ = report;
     return report;
 }
-
 
 void Runtime::drop_saved_copy(const ObjectId& id) {
     auto& entry = entries_.at(id);
@@ -462,32 +536,60 @@ SemanticRegistry Runtime::snapshot() const {
 }
 
 double Runtime::preserve(const ObjectId& id) {
+    return preserve_measured(id).total_us;
+}
+
+PreservationMeasurement Runtime::preserve_measured(const ObjectId& id) {
     auto& entry = entries_.at(id);
     if (!entry.metadata.local_read_us)
         throw std::runtime_error("No local read estimate registered: " + id);
     const auto bytes = view(id);
-    const auto start = Clock::now();
+    PreservationMeasurement result;
+    result.bytes = bytes.size();
+    const auto total_start = Clock::now();
     auto temporary = entry.file;
     temporary += ".tmp";
+
+    int fd = -1;
     try {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(bytes.data()), stream_size(bytes.size()));
-        out.close();
-        if (!out) throw std::runtime_error("Backing write failed: " + id);
-        std::filesystem::rename(temporary, entry.file);
+        const auto open_start = Clock::now();
+        fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        result.open_us = elapsed(open_start);
+        if (fd < 0)
+            throw std::system_error(errno, std::generic_category(), "open temporary backing file " + id);
+
+        const auto write_start = Clock::now();
+        write_all(fd, bytes, id);
+        result.write_us = elapsed(write_start);
+
+        const auto close_start = Clock::now();
+        const int close_result = ::close(fd);
+        const int close_error = errno;
+        fd = -1;
+        result.close_us = elapsed(close_start);
+        if (close_result != 0)
+            throw std::system_error(close_error, std::generic_category(), "close backing file " + id);
+
+        const auto rename_start = Clock::now();
+        if (::rename(temporary.c_str(), entry.file.c_str()) != 0)
+            throw std::system_error(errno, std::generic_category(), "commit backing file " + id);
+        result.rename_us = elapsed(rename_start);
         entry.saved = true;
     } catch (...) {
+        if (fd >= 0) ::close(fd);
         std::error_code ec;
         std::filesystem::remove(temporary, ec);
         throw;
     }
-    const double measured = elapsed(start);
+    result.total_us = elapsed(total_start);
+    result.other_us = std::max(0.0, result.total_us - result.open_us - result.write_us -
+        result.close_us - result.rename_us);
     if (learning_) {
         entry.metadata.local_write_us = entry.write_samples++ == 0
-            ? measured
-            : 0.8 * *entry.metadata.local_write_us + 0.2 * measured;
+            ? result.total_us
+            : 0.8 * *entry.metadata.local_write_us + 0.2 * result.total_us;
     }
-    return measured;
+    return result;
 }
 
 void Runtime::discard(const ObjectId& id) {

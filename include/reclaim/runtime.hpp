@@ -30,6 +30,16 @@ struct StepMeasurement {
     double validation_us = 0;
 };
 
+struct PreservationMeasurement {
+    std::size_t bytes = 0;
+    double open_us = 0;
+    double write_us = 0;
+    double close_us = 0;
+    double rename_us = 0;
+    double other_us = 0;
+    double total_us = 0;
+};
+
 struct EvictionEvent {
     ObjectId object;
     EvictionAction action = EvictionAction::PreserveBytes;
@@ -40,6 +50,10 @@ struct EvictionEvent {
     double measured_write_us = 0;
     double score = 0;
     std::size_t transitive_dependents = 0;
+    double dependent_weight = 0;
+    double dependency_penalty_us = 0;
+    PreservationMeasurement preservation;
+    double discard_us = 0;
 };
 
 struct EvictionReport {
@@ -49,6 +63,19 @@ struct EvictionReport {
     std::size_t bytes_freed = 0;
     double selection_us = 0;
     double preservation_us = 0;
+    double preservation_open_us = 0;
+    double preservation_write_us = 0;
+    double preservation_close_us = 0;
+    double preservation_rename_us = 0;
+    double preservation_other_us = 0;
+    double discard_us = 0;
+    double bookkeeping_us = 0;
+    std::size_t candidates_considered = 0;
+    std::size_t candidates_with_dependents = 0;
+    std::size_t max_transitive_dependents_seen = 0;
+    double max_dependent_weight_seen = 0;
+    double max_dependency_penalty_us_seen = 0;
+    ObjectId max_dependency_penalty_object;
     double total_us = 0;
     std::vector<EvictionEvent> events;
 };
@@ -96,6 +123,10 @@ public:
     void clear_memory_budget() noexcept { memory_budget_.reset(); }
     void set_eviction_policy(EvictionPolicy policy) noexcept { eviction_policy_ = policy; }
     EvictionPolicy eviction_policy() const noexcept { return eviction_policy_; }
+    // Heuristic coefficient for the dependency-aware eviction penalty. Exposed
+    // so Stage 2.1 can measure policy sensitivity rather than burying 0.25.
+    void set_dependency_penalty_weight(double weight);
+    double dependency_penalty_weight() const noexcept { return dependency_penalty_weight_; }
     std::optional<std::size_t> memory_budget() const noexcept { return memory_budget_; }
     EvictionReport enforce_budget();
     const EvictionReport& last_eviction_report() const noexcept { return last_eviction_report_; }
@@ -130,6 +161,15 @@ private:
         std::uint64_t access_count = 0;
     };
 
+    struct SelectionDiagnostics {
+        std::size_t candidates_considered = 0;
+        std::size_t candidates_with_dependents = 0;
+        std::size_t max_transitive_dependents = 0;
+        double max_dependent_weight = 0;
+        double max_dependency_penalty_us = 0;
+        ObjectId max_dependency_penalty_object;
+    };
+
     struct Candidate {
         ObjectId id;
         EvictionAction action = EvictionAction::PreserveBytes;
@@ -138,6 +178,8 @@ private:
         bool write_cost_known = false;
         double score = 0;
         std::size_t transitive_dependents = 0;
+        double dependent_weight = 0;
+        double dependency_penalty_us = 0;
         std::uint64_t last_access = 0;
     };
 
@@ -148,17 +190,20 @@ private:
                                       std::optional<RecoveryKind> force = std::nullopt) const;
     SemanticRegistry snapshot_for_eviction(const ObjectId& candidate, RecoveryKind forced) const;
     std::optional<RecoveryPlan> estimate_eviction_route(const ObjectId& id, RecoveryKind forced) const;
-    std::optional<Candidate> choose_victim(const std::unordered_set<ObjectId>& protected_ids);
+    std::optional<Candidate> choose_victim(const std::unordered_set<ObjectId>& protected_ids,
+                                           SelectionDiagnostics* diagnostics = nullptr);
     std::size_t count_transitive_dependents(const ObjectId& id,
                                             const std::unordered_map<ObjectId, std::vector<ObjectId>>& reverse) const;
     EvictionReport reclaim_to_fit(std::size_t incoming_bytes,
                                   const std::unordered_set<ObjectId>& protected_ids = {});
     void ensure_capacity(std::size_t incoming_bytes);
     void drop_saved_copy(const ObjectId& id);
+    PreservationMeasurement preserve_measured(const ObjectId& id);
 
     bool learning_ = false;
     PlannerKind planner_ = PlannerKind::Optimized;
     EvictionPolicy eviction_policy_ = EvictionPolicy::LruPreserve;
+    double dependency_penalty_weight_ = 0.25;
     const ValidationMode validation_;
     std::filesystem::path directory_;
     std::unordered_map<ObjectId, Entry> entries_;

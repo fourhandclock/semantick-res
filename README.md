@@ -34,7 +34,7 @@ cmake --build build -j2
 ctest --test-dir build --output-on-failure
 
 ./build/reclaim_local_demo
-python3 experiments/sweep.py --out results/stage1.1
+./build/reclaim_budget_demo
 ```
 
 ## References

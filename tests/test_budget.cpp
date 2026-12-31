@@ -55,6 +55,12 @@ int main() {
             require(report.events.front().object == "A", "LRU did not evict the oldest object");
             require(report.events.front().action == EvictionAction::PreserveBytes,
                     "LRU-preserve did not preserve bytes");
+            require(report.events.front().preservation.bytes == 4096,
+                    "Preservation breakdown did not record object size");
+            require(report.events.front().preservation.total_us > 0.0,
+                    "Preservation breakdown did not record total duration");
+            require(report.preservation_us > 0.0 && report.preservation_write_us > 0.0,
+                    "Aggregate preservation timings were not recorded");
             require(runtime.resident_bytes() == 8192, "Managed budget was not enforced");
             const auto recovered = runtime.materialize("A", RecoveryKind::LocalRead);
             require(recovered.plan.steps.size() == 1 &&
@@ -149,6 +155,69 @@ int main() {
                     "Dependency-aware policy evicted a shared dependency instead of the leaf");
             require(report.events.front().transitive_dependents == 0,
                     "Leaf object should have no transitive dependents");
+        }
+
+        // A shared dependency with many recently used descendants should be
+        // selected by CostAware (cheap direct recovery) but protected by the
+        // DependencyAware heuristic. This exercises non-zero dependency weight.
+        {
+            constexpr std::size_t fanout = 16;
+            Runtime cost_aware;
+            Runtime dependency_aware;
+
+            auto install_graph = [](Runtime& runtime) {
+                runtime.add(metadata("root", 5.0, 1.0, 1000.0), filled(4096, 0x5a),
+                            fill_recipe(0x5a));
+                for (std::size_t i = 0; i < fanout; ++i) {
+                    const auto id = "child-" + std::to_string(i);
+                    const auto salt = static_cast<unsigned char>(i + 1);
+                    auto child = metadata(id, 10.0, 1.0, 1000.0);
+                    child.dependencies = {"root"};
+                    auto expected = filled(4096, 0x5a);
+                    for (auto& byte : expected) byte ^= static_cast<std::byte>(salt);
+                    runtime.add(std::move(child), std::move(expected),
+                        [salt](std::span<const ByteView> inputs, std::span<std::byte> output) {
+                            if (inputs.size() != 1 || inputs.front().size() != output.size())
+                                throw std::runtime_error("Unexpected fanout recipe input");
+                            for (std::size_t j = 0; j < output.size(); ++j)
+                                output[j] = inputs.front()[j] ^ static_cast<std::byte>(salt);
+                        });
+                }
+                // Make the descendants recently/frequently used while leaving
+                // their shared root cold from the application's perspective.
+                for (int pass = 0; pass < 3; ++pass)
+                    for (std::size_t i = 0; i < fanout; ++i)
+                        (void)runtime.view("child-" + std::to_string(i));
+            };
+
+            install_graph(cost_aware);
+            install_graph(dependency_aware);
+            cost_aware.set_eviction_policy(EvictionPolicy::CostAware);
+            dependency_aware.set_eviction_policy(EvictionPolicy::DependencyAware);
+
+            const auto budget = (fanout) * 4096; // one object must be evicted
+            const auto cost_report = cost_aware.set_memory_budget(budget);
+            const auto dependency_report = dependency_aware.set_memory_budget(budget);
+
+            require(cost_report.events.size() == 1 && cost_report.events.front().object == "root",
+                    "Cost-aware baseline should evict the cheap shared root");
+            require(cost_report.events.front().transitive_dependents == fanout,
+                    "Shared root dependent count was not recorded");
+            require(dependency_report.events.size() == 1 &&
+                    dependency_report.events.front().object != "root",
+                    "Dependency-aware policy should protect the shared root");
+            require(dependency_report.events.front().transitive_dependents == 0,
+                    "Dependency-aware policy should select a leaf in this workload");
+            require(dependency_report.max_dependency_penalty_us_seen > 0.0,
+                    "Dependency-aware planner did not calculate a dependency penalty");
+            require(dependency_report.max_dependency_penalty_object == "root",
+                    "Dependency-aware planner did not identify the shared root as penalized");
+            require(dependency_report.max_transitive_dependents_seen >= fanout,
+                    "Dependency-aware diagnostics missed the shared descendants");
+            require(dependency_aware.resident("root"),
+                    "Dependency-aware policy did not retain the shared root");
+            require(!cost_aware.resident("root"),
+                    "Cost-aware baseline unexpectedly retained the shared root");
         }
 
         // An active budget also applies to new managed allocations.

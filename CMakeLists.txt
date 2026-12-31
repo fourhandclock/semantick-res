@@ -34,6 +34,9 @@ target_link_libraries(reclaim_local_demo PRIVATE reclaim_core)
 add_executable(reclaim_budget_demo apps/budget_demo.cpp)
 target_link_libraries(reclaim_budget_demo PRIVATE reclaim_core)
 
+add_executable(reclaim_policy_bench apps/policy_benchmark.cpp)
+target_link_libraries(reclaim_policy_bench PRIVATE reclaim_core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(reclaim_tests tests/test_planner.cpp)
@@ -48,6 +51,8 @@ if(BUILD_TESTING)
     add_executable(reclaim_budget_tests tests/test_budget.cpp)
     target_link_libraries(reclaim_budget_tests PRIVATE reclaim_core)
     add_test(NAME budget_tests COMMAND reclaim_budget_tests)
+    add_test(NAME policy_benchmark_smoke COMMAND reclaim_policy_bench
+        --dependents 8 --budget-pages 2 --request-rounds 1 --warm-accesses 2 --trials 1)
 endif()
 
 add_executable(reclaim_bench apps/benchmark.cpp)
